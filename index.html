@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Lyric LED Disco</title>
+<meta name="claude:search" content="A disco LED board that spells song lyrics word by word and blinks to the music. Load your own audio, paste lyrics or LRC timings, or tap to sync.">
+<link href="https://fonts.googleapis.com/css2?family=Bungee&family=Figtree:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:#170a2e;color:#f6efff;font:16px/1.5 Figtree,system-ui,sans-serif}
+main{max-width:900px;margin:auto;padding:16px}
+h2{font:20px Bungee,Impact,sans-serif}
+h1{font:28px Bungee,Impact,sans-serif;margin:0 0 12px}
+canvas{width:100%;display:block;background:#07030f;border:6px solid #3b2466;border-radius:14px}
+#line{min-height:3em;text-align:center;font-size:18px;color:#a996d0}
+#line b{color:#ffe45c}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0}
+button,.file{font:600 15px Figtree,system-ui,sans-serif;background:#ff3d9a;color:#170a2e;border:0;border-radius:99px;padding:10px 18px;cursor:pointer}
+button.alt,.file{background:#38e8ff}
+.file input{position:absolute;opacity:0;width:1px}
+.file:focus-within,button:focus-visible{outline:3px solid #fff}
+audio{width:100%}
+textarea{width:100%;height:150px;background:#24124a;color:inherit;border:2px solid #3b2466;border-radius:10px;padding:10px;font:inherit}
+</style>
+</head>
+<body>
+<main>
+<h1>Lyric LED Disco</h1>
+<canvas id="c" width="960" height="360" aria-label="LED board"></canvas>
+<p id="line" aria-live="off"></p>
+<div class="row">
+<button id="play">Play</button>
+<button id="sync" class="alt">Start tap sync</button>
+<label class="file">Choose song<input type="file" id="song" accept="audio/*"></label>
+<label><input type="checkbox" id="calm"> Calm lights</label>
+</div>
+<audio id="audio" controls hidden></audio>
+<p id="status" role="status">Press Play for a silent demo, or choose your own song. Lights flash, so turn on Calm lights if that bothers you.</p>
+<textarea id="lyrics" aria-label="Lyrics" placeholder="Paste lyrics, one line per row, or LRC text like [00:12.50] your line"></textarea>
+<h2>Code for real LEDs</h2>
+<div class="row"><label>How many LEDs? <input type="number" id="count" min="1" max="16" value="8" style="width:5em;font:inherit;padding:6px"></label></div>
+<div id="leds" class="row" aria-label="Preview of your LEDs"></div>
+<div class="row"><button id="make">Make Arduino code</button><button id="copy" class="alt">Copy code</button></div>
+<p id="info" role="status">Sync your lyrics first, then make the code.</p>
+<textarea id="code" aria-label="Arduino code" readonly spellcheck="false"></textarea>
+</main>
+<script>
+const $=id=>document.getElementById(id),audio=$('audio'),box=$('lyrics'),c=$('c'),g=c.getContext('2d');
+const COLS=64,ROWS=24,off=document.createElement('canvas');off.width=COLS;off.height=16;
+const o=off.getContext('2d',{willReadFrequently:true});
+const calm=$('calm');calm.checked=matchMedia('(prefers-reduced-motion: reduce)').matches;
+let words=[],ac,an,bins,demo=false,demoStart=0,hue=320,lastBeat=0,avg=0,shown=null,mask=[],tap=null;
+
+box.value="Turn the lights up high\nFeel the floor begin to glow\nEvery beat is calling me\nDance until the morning shows";
+
+const sample=box.value;
+const secs=(m,s)=>+m*60+parseFloat(s);
+const stamp=t=>String(Math.floor(t/60)).padStart(2,'0')+':'+(t%60).toFixed(2).padStart(5,'0');
+
+function parse(){
+  const lines=box.value.split('\n').map(raw=>{
+    const m=raw.match(/^\s*\[(\d+):(\d+(?:\.\d+)?)\]/);
+    return {t:m?secs(m[1],m[2]):null,text:raw.replace(/\[[^\]]*\]/g,'').trim()};
+  }).filter(l=>l.text);
+  const timed=lines.some(l=>l.t!==null);
+  const total=demo||!audio.duration?lines.length*4:audio.duration;
+  words=[];
+  lines.forEach((l,i)=>{
+    if(timed&&l.t===null)return;
+    const start=timed?l.t:i*total/lines.length;
+    const next=timed?(lines.slice(i+1).find(x=>x.t!==null)?.t??start+4):(i+1)*total/lines.length;
+    const exact=[...l.text.matchAll(/<(\d+):(\d+(?:\.\d+)?)>\s*([^<]+)/g)];
+    if(exact.length){
+      exact.forEach(m=>words.push({t:secs(m[1],m[2]),w:m[3].trim(),line:i,end:next}));
+      return;
+    }
+    const list=l.text.split(/\s+/),len=list.reduce((a,w)=>a+w.length+1,0);
+    const span=Math.min(next-start,len*0.3+1);
+    let t=start;
+    list.forEach(w=>{words.push({t,w,line:i,end:next});t+=span*(w.length+1)/len});
+  });
+  shown=null;
+}
+
+const now=()=>demo?((performance.now()-demoStart)/1000)%(box.value.trim().split('\n').length*4):audio.currentTime;
+const playing=()=>demo||!audio.paused;
+
+function draw(word){
+  o.clearRect(0,0,COLS,16);
+  let size=15;
+  do{o.font='bold '+size+'px Arial';size--}while(o.measureText(word).width>COLS-2&&size>5);
+  o.textAlign='center';o.textBaseline='middle';o.fillStyle='#fff';
+  o.fillText(word,COLS/2,8.5,COLS-2);
+  const d=o.getImageData(0,0,COLS,16).data;
+  mask=Array.from({length:COLS*16},(_,i)=>d[i*4+3]>100);
+}
+
+function levels(t){
+  if(an&&!demo){
+    an.getByteFrequencyData(bins);
+    return Array.from({length:COLS},(_,x)=>bins[1+Math.floor(x*x/40)]/255);
+  }
+  if(!demo)return Array(COLS).fill(0);
+  const kick=Math.pow(1-(t*2%1),3);
+  return Array.from({length:COLS},(_,x)=>x<7?kick:.25+.3*Math.abs(Math.sin(t*5+x*.6)));
+}
+
+function frame(){
+  const t=now(),on=playing();
+  let cur=null;
+  if(tap===null)for(const w of words){if(w.t<=t)cur=w;else break}
+  else cur=words[tap-1]||null;
+  if(cur&&tap===null&&t>cur.end)cur=null;
+  if(cur!==shown){
+    shown=cur;draw(cur?cur.w:'');
+    $('line').replaceChildren(...(cur?words.filter(w=>w.line===cur.line):[]).map(w=>{
+      const e=document.createElement(w===cur?'b':'span');e.textContent=w.w+' ';return e}));
+  }
+  const lv=on?levels(t):Array(COLS).fill(0);
+  const bass=lv.slice(0,7).reduce((a,b)=>a+b,0)/7;
+  const ms=performance.now();
+  if(on&&bass>.35&&bass>avg*1.2&&ms-lastBeat>(calm.checked?900:340)){lastBeat=ms;hue=(hue+67)%360}
+  avg=avg*.95+bass*.05;
+  const flash=calm.checked?0:Math.max(0,1-(ms-lastBeat)/250);
+  g.clearRect(0,0,960,360);
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    let color='#1c1130',r=5;
+    const text=y>=4&&y<20&&mask[(y-4)*COLS+x];
+    const edge=y<2||y>21||x<1||x>62;
+    if(text){color=`hsl(${hue+x*2},100%,${65+flash*20}%)`;r=6.8}
+    else if(edge){
+      if(on&&(x+y+(calm.checked?0:Math.floor(t*6)))%4===0){color=`hsl(${hue+180},100%,60%)`;r=6}
+    }else if(y>=20-lv[x]*9){color=`hsla(${hue+120},100%,55%,.45)`}
+    else if(flash&&(x*7+y*13)%23===0){color=`hsla(${hue+60},100%,60%,${flash})`}
+    g.fillStyle=color;g.beginPath();g.arc(x*15+7.5,y*15+7.5,r,0,7);g.fill();
+  }
+  preview(t,on?cur:null);
+  requestAnimationFrame(frame);
+}
+
+function connect(){
+  if(!ac){
+    ac=new AudioContext();an=ac.createAnalyser();an.fftSize=512;an.smoothingTimeConstant=.6;
+    bins=new Uint8Array(an.frequencyBinCount);
+    ac.createMediaElementSource(audio).connect(an);an.connect(ac.destination);
+  }
+  ac.resume();
+}
+const label=()=>$('play').textContent=playing()?'Pause':'Play';
+$('song').onchange=e=>{
+  const f=e.target.files[0];if(!f)return;
+  demo=false;audio.src=URL.createObjectURL(f);audio.hidden=false;label();
+  $('status').textContent='Song loaded. Paste its lyrics below, then use tap sync for word-exact timing.';
+  if(box.value===sample)box.value='';parse();$('code').value='';
+  findBeats(f).then(()=>$('info').textContent=beats.length+' beats found in the song.').catch(()=>$('info').textContent='Could not read beats from this file. Word blinking still works.');
+};
+audio.onloadedmetadata=parse;
+audio.onplay=()=>{connect();label()};
+audio.onpause=label;
+$('play').onclick=()=>{
+  if(audio.src){audio.paused?audio.play():audio.pause()}
+  else{demo=!demo;demoStart=performance.now();label();parse()}
+};
+box.oninput=()=>{tap=null;parse()};
+
+function endSync(){
+  let line=-1,out=[];
+  words.slice(0,tap).forEach(w=>{
+    if(w.line!==line){line=w.line;out.push(`[${stamp(w.stamp)}]`)}
+    out[out.length-1]+=` <${stamp(w.stamp)}> ${w.w}`;
+  });
+  const rest=tap<words.length;
+  if(!rest){box.value=out.join('\n')}
+  tap=null;audio.pause();audio.currentTime=0;parse();
+  $('sync').textContent='Start tap sync';
+  $('status').textContent=rest?'Sync cancelled. Your lyrics are unchanged.':'Synced. Press Play, and copy the text below to save your timings.';
+}
+function hit(){
+  words[tap].stamp=audio.currentTime;tap++;
+  if(tap===words.length){endSync()}else $('sync').textContent='Tap: '+words[tap].w;
+}
+$('sync').onclick=()=>{
+  if(tap!==null)return hit();
+  if(!audio.src||!words.length){$('status').textContent='Choose a song and paste its lyrics first.';return}
+  tap=0;audio.currentTime=0;audio.play();
+  $('sync').textContent='Tap: '+words[0].w;
+  $('status').textContent='Tap the button (or press Space) as each word is sung. Press Escape to cancel.';
+};
+addEventListener('keydown',e=>{
+  if(tap===null)return;
+  if(e.code==='Space'){e.preventDefault();if(!e.repeat)hit()}
+  if(e.key==='Escape')endSync();
+});
+addEventListener('keyup',e=>{if(tap!==null&&e.code==='Space')e.preventDefault()});
+
+let beats=[];
+async function findBeats(file){
+  beats=[];
+  const tmp=new AudioContext(),buf=await tmp.decodeAudioData(await file.arrayBuffer());tmp.close();
+  const oc=new OfflineAudioContext(1,buf.length,buf.sampleRate),src=oc.createBufferSource(),lp=oc.createBiquadFilter();
+  src.buffer=buf;lp.type='lowpass';lp.frequency.value=150;src.connect(lp);lp.connect(oc.destination);src.start();
+  const d=(await oc.startRendering()).getChannelData(0),n=Math.floor(buf.sampleRate*.02),e=[];
+  for(let i=0;i+n<=d.length;i+=n){let v=0;for(let j=i;j<i+n;j++)v+=d[j]*d[j];e.push(Math.sqrt(v/n))}
+  let last=-1000;
+  e.forEach((v,i)=>{
+    const near=e.slice(Math.max(0,i-50),i+50),mean=near.reduce((a,b)=>a+b,0)/near.length;
+    if(v>mean*1.4&&v>.02&&i*20-last>=300){last=i*20;beats.push(last)}
+  });
+}
+const PINS=['2','3','4','5','6','7','8','9','12','13','A0','A1','A2','A3','A4','A5'];
+const ledCount=()=>Math.max(1,Math.min(16,Math.round(+$('count').value)||8));
+function cue(w,i,N){
+  const next=words[i+1]?words[i+1].t:w.t+1;
+  const dur=Math.round(Math.max(.1,Math.min(next-w.t,1.5))*1000);
+  let h=0;for(const ch of w.w.toLowerCase())h=(h*31+ch.codePointAt(0))>>>0;
+  const mid=(N-1)/2;
+  const shapes=[x=>true,x=>x%2===0,x=>x%2===1,x=>x<N/2,x=>x>=Math.floor(N/2),
+    x=>Math.abs(x-mid)<=N/4,x=>Math.abs(x-mid)>=N/4,x=>x===h%N];
+  let pat=0;for(let x=0;x<N;x++)if(shapes[h%8](x))pat|=1<<x;
+  return {dur,pat:pat||1,n:Math.min(6,(w.w.match(/[aeiouy]+/gi)||[1]).length)};
+}
+function preview(t,cur){
+  const box=$('leds'),N=ledCount();
+  if(box.children.length!==N)box.replaceChildren(...Array.from({length:N},()=>{
+    const d=document.createElement('i');d.style.cssText='width:26px;height:26px;border-radius:50%';return d}));
+  let lit=0;
+  if(cur){const q=cue(cur,words.indexOf(cur),N),ms=(t-cur.t)*1000;
+    if(ms>=0&&ms<q.dur&&Math.floor(ms/(q.dur/(q.n*2)))%2===0)lit=q.pat}
+  [...box.children].forEach((d,x)=>d.style.background=lit>>x&1?'#ffe45c':'#3b2466');
+}
+function sketch(){
+  const N=ledCount(),pins=PINS.slice(0,N);
+  const cues=words.map((w,i)=>{
+    const q=cue(w,i,N);
+    return `  {${Math.round(w.t*1000)}UL, ${q.dur}, 0x${q.pat.toString(16)}, ${q.n}}, // ${w.w.replace(/\\/g,'')}`;
+  });
+  return `// ${N} word LEDs on pins ${pins.join(', ')}, beat LED on pin 11 (each with a 220 ohm resistor)
+// Start button between pin 10 and GND: press it as the song starts
+#include <avr/pgmspace.h>
+
+struct Cue { uint32_t at; uint16_t len; uint16_t pattern; byte blinks; };
+const Cue cues[] PROGMEM = {
+${cues.join('\n')}
+};
+const uint32_t beats[] PROGMEM = { ${[...beats.map(b=>b+'UL'),'0xFFFFFFFFUL'].join(', ')} };
+const int CUES = sizeof(cues) / sizeof(cues[0]);
+const int BEATS = sizeof(beats) / sizeof(beats[0]);
+
+const byte ledPins[] = { ${pins.join(', ')} };
+const int LEDS = ${N};
+
+uint32_t t0;
+int c, b;
+bool running = false;
+
+void show(uint16_t p) {
+  for (int i = 0; i < LEDS; i++) digitalWrite(ledPins[i], bitRead(p, i));
+}
+
+void setup() {
+  for (int i = 0; i < LEDS; i++) pinMode(ledPins[i], OUTPUT);
+  pinMode(11, OUTPUT);
+  pinMode(10, INPUT_PULLUP);
+}
+
+void loop() {
+  if (!running) {
+    if (digitalRead(10) == LOW) { t0 = millis(); c = 0; b = 0; running = true; }
+    return;
+  }
+  uint32_t now = millis() - t0;
+
+  // beat LED
+  while (b < BEATS - 1 && now > pgm_read_dword(&beats[b]) + 80) b++;
+  uint32_t beat = pgm_read_dword(&beats[b]);
+  digitalWrite(11, now >= beat && now <= beat + 80);
+
+  // one blink per syllable of the current word
+  Cue q, next;
+  memcpy_P(&q, &cues[c], sizeof(Cue));
+  if (c + 1 < CUES) {
+    memcpy_P(&next, &cues[c + 1], sizeof(Cue));
+    if (now >= next.at) { c++; return; }
+  }
+  if (now >= q.at && now < q.at + q.len) {
+    uint16_t slot = q.len / (q.blinks * 2);
+    show(((now - q.at) / slot) % 2 == 0 ? q.pattern : 0);
+  } else {
+    show(0);
+  }
+  if (c == CUES - 1 && now > q.at + q.len + 1000) { running = false; digitalWrite(11, LOW); }
+}
+`;
+}
+$('count').onchange=()=>{$('count').value=ledCount();$('code').value=''};
+$('make').onclick=()=>{
+  if(!words.length){$('info').textContent='Paste some lyrics first.';return}
+  $('code').value=sketch();
+  $('info').textContent=`Made code for ${words.length} words and ${beats.length} beats.`+(audio.src?'':' No song loaded, so timings are only estimates.');
+};
+$('copy').onclick=async()=>{
+  const t=$('code');if(!t.value)return;
+  try{await navigator.clipboard.writeText(t.value);$('info').textContent='Copied. Paste it into the Arduino IDE.'}
+  catch{t.select();$('info').textContent='Press Ctrl+C to copy the selected code.'}
+};
+
+parse();frame();
+</script>
+</body>
+</html>
